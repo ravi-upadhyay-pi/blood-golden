@@ -1,0 +1,15 @@
+--- expected/sample.txt
++++ actual/sample.txt
+@@ -1,6 +1,6 @@
+ alpha
+ beta
+-gamma
++GAMMA
+ delta
+ epsilon
+ zeta
+@@ -8,3 +8,4 @@
+ theta
+ iota
+ kappa
++lambda

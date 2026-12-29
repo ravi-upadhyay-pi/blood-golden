@@ -1,0 +1,392 @@
+namespace golden.tests
+
+// Self-tests for `golden`: exact match, unified diff formatting (self-verified against a
+// checked-in golden file), edge cases, missing golden reporting, UPDATE_GOLDENS in-place
+// creation, broken symlink overwrite, mtime preservation, and missing BLOOD_PACKAGE_ROOT.
+
+/// Renders a sample multi-line diff used to self-test `golden.format_unified_diff` via `golden.assert_golden`.
+priv fn sample_unified_diff() -> str {
+    let expected = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\n"
+    let actual = "alpha\nbeta\nGAMMA\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\n"
+    golden.format_unified_diff("sample.txt", expected, actual)
+}
+
+priv fn make_numbered_lines(prefix: str, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        out.push(prefix)
+        std.text.push_u64(mut out, i)
+        out.push("\n")
+    }
+    out
+}
+
+test "assertGolden_exactMatch_passes" {
+    provide { std.sys.Host } {
+        // Arrange: expected diff matching the checked-in golden file.
+        let rendered = sample_unified_diff()
+
+        // Act: assert against both bare and trailing-slash directory forms.
+        golden.assert_golden("golden", "diff_sample.golden", rendered)
+        golden.assert_golden("golden/", "diff_sample.golden", rendered)
+
+        // Assert: reached without failing.
+        assert true
+    }
+}
+
+test "checkGolden_mismatch_formatsUnifiedDiffAndHint" {
+    provide { std.sys.Host } {
+        // Arrange: UPDATE_GOLDENS unset so check_golden compares against disk.
+        let patch = std.sys.EnvPatch.new().unset("UPDATE_GOLDENS")
+
+        // Act: check differing content.
+        let res = provide { std.sys.Env.Overlay(move patch) } {
+            try golden.check_golden("golden", "diff_sample.golden", "different output\n")
+        }
+
+        // Assert: error contains unified diff headers, added line, and update command hint.
+        let .Err(err) = res else { assert false }
+        assert err.path == "golden/diff_sample.golden"
+        assert err.message.contains("--- expected/golden/diff_sample.golden")
+        assert err.message.contains("+++ actual/golden/diff_sample.golden")
+        assert err.message.contains("+different output")
+        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+    }
+}
+
+test "formatUnifiedDiff_identicalInputs_returnsEmpty" {
+    // Arrange: matching multi-line text.
+    let text = "alpha\nbeta\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("same.txt", text, text)
+
+    // Assert: identical inputs emit no diff.
+    assert diff == ""
+}
+
+test "formatUnifiedDiff_emptyExpected_anchorsAtZero" {
+    // Arrange: empty expected content and two actual lines.
+    let expected = ""
+    let actual = "one\ntwo\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("new.txt", expected, actual)
+
+    // Assert: pure insertion hunk uses @@ -0,0 +1,2 @@.
+    assert diff == "--- expected/new.txt\n+++ actual/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+}
+
+test "formatUnifiedDiff_emptyActual_anchorsAtZero" {
+    // Arrange: two expected lines and empty actual content.
+    let expected = "one\ntwo\n"
+    let actual = ""
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("old.txt", expected, actual)
+
+    // Assert: pure deletion hunk uses @@ -1,2 +0,0 @@.
+    assert diff == "--- expected/old.txt\n+++ actual/old.txt\n@@ -1,2 +0,0 @@\n-one\n-two\n"
+}
+
+test "formatUnifiedDiff_trailingNewline_highlightsDifference" {
+    // Arrange: same line with and without a trailing newline.
+    let expected = "hello\n"
+    let actual = "hello"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("nl.txt", expected, actual)
+
+    // Assert: missing final newline is called out explicitly.
+    assert diff.contains("-hello\n")
+    assert diff.contains("+hello\n\\ No newline at end of file\n")
+}
+
+test "formatUnifiedDiff_unequalLengthsTrailingNewline_marksLastLineChanged" {
+    // Arrange: expected omits final newline while actual appends another line.
+    let expected = "a\nb"
+    let actual = "a\nb\nc\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("nl.txt", expected, actual)
+
+    // Assert: line b is replaced rather than treated as equal.
+    assert diff == "--- expected/nl.txt\n+++ actual/nl.txt\n@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n"
+}
+
+test "formatUnifiedDiff_trailingBlankLine_reportsAddedEmptyLine" {
+    // Arrange: one line versus one line plus an extra blank line.
+    let expected = "a\n"
+    let actual = "a\n\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("blank.txt", expected, actual)
+
+    // Assert: added blank line appears as a single + line.
+    assert diff == "--- expected/blank.txt\n+++ actual/blank.txt\n@@ -1,1 +1,2 @@\n a\n+\n"
+}
+
+test "formatUnifiedDiff_crlfVsLf_reportsChangedLine" {
+    // Arrange: CRLF expected line versus LF actual line.
+    let expected = "a\r\n"
+    let actual = "a\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("eol.txt", expected, actual)
+
+    // Assert: line ending mismatch is surfaced as a change.
+    assert diff == "--- expected/eol.txt\n+++ actual/eol.txt\n@@ -1,1 +1,1 @@\n-a\r\n+a\n"
+}
+
+test "formatUnifiedDiff_multibyteUtf8_preservesCharacters" {
+    // Arrange: lines containing non-ASCII UTF-8 text.
+    let expected = "café\n日本語\n"
+    let actual = "café\n한국어\n"
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("utf8.txt", expected, actual)
+
+    // Assert: UTF-8 characters remain intact in context and edit lines.
+    assert diff == "--- expected/utf8.txt\n+++ actual/utf8.txt\n@@ -1,2 +1,2 @@\n café\n-日本語\n+한국어\n"
+}
+
+test "formatUnifiedDiff_hunkBoundary_mergesAtSixAndSplitsAtSeven" {
+    // Arrange: two single-line edits separated by 6 equal lines (merged) and 7 equal lines (split).
+    let exp_merged = "a0\nc1\nc2\nc3\nc4\nc5\nc6\nb0\n"
+    let act_merged = "a1\nc1\nc2\nc3\nc4\nc5\nc6\nb1\n"
+    let exp_split = "a0\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nb0\n"
+    let act_split = "a1\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nb1\n"
+
+    // Act: format both diffs.
+    let merged = golden.format_unified_diff("m.txt", exp_merged, act_merged)
+    let split = golden.format_unified_diff("s.txt", exp_split, act_split)
+
+    // Assert: 6 equal lines stay in one hunk; 7 equal lines produce two hunks.
+    assert std.text.count(merged, "@@ ") == 1
+    assert std.text.count(split, "@@ ") == 2
+}
+
+test "formatUnifiedDiff_largeDiffAboveDpLimit_fallsBackCleanly" {
+    // Arrange: 505 differing lines on each side (505 * 505 = 255025 > MAX_DP_CELLS).
+    let expected = make_numbered_lines("old-", 505)
+    let actual = make_numbered_lines("new-", 505)
+
+    // Act: format the diff.
+    let diff = golden.format_unified_diff("big.txt", expected, actual)
+
+    // Assert: fallback emits the full replacement hunk without overflowing or panicking.
+    assert diff.starts_with("--- expected/big.txt\n+++ actual/big.txt\n@@ -1,505 +1,505 @@\n")
+    assert diff.contains("-old-0\n")
+    assert diff.contains("+new-504\n")
+}
+
+test "checkGolden_missingFile_reportsCreateHint" {
+    provide { std.sys.Host } {
+        // Arrange: UPDATE_GOLDENS unset and a non-existent golden file.
+        let patch = std.sys.EnvPatch.new().unset("UPDATE_GOLDENS")
+
+        // Act: check against the missing path.
+        let res = provide { std.sys.Env.Overlay(move patch) } {
+            try golden.check_golden("golden", "does_not_exist.golden", "abc\n")
+        }
+
+        // Assert: error mentions the missing file and update command hint.
+        let .Err(err) = res else { assert false }
+        assert err.path == "golden/does_not_exist.golden"
+        assert err.message.contains("missing golden file 'golden/does_not_exist.golden'")
+        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+    }
+}
+
+test "assertGolden_bareDirAndMixedCaseUpdate_writesToPackageRoot" {
+    provide { std.sys.Host } {
+        // Arrange: an empty temp package root.
+        let tmp = std.test.TempDir.with_prefix("blood_golden_bare_")?
+        let root = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "tRuE")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+
+        // Act: write using empty dir and dot dir under mixed-case UPDATE_GOLDENS=tRuE.
+        provide { std.sys.Env.Overlay(move patch) } {
+            golden.assert_golden("", "empty_dir.golden", "empty\n")
+            golden.assert_golden(".", "dot_dir.golden", "dot\n")
+        }
+
+        // Assert: both files were written directly at the package root.
+        assert std.sys.Fs.read_text(std.path.join(root, "empty_dir.golden"))? == "empty\n"
+        assert std.sys.Fs.read_text(std.path.join(root, "dot_dir.golden"))? == "dot\n"
+    }
+}
+
+test "checkGolden_falsyUpdateValues_stayInCompareMode" {
+    provide { std.sys.Host } {
+        // Arrange: falsy UPDATE_GOLDENS values.
+        let falsy = ["0", "false", ""]
+        let messages: Vec<str> = []
+
+        // Act: run check_golden under each falsy value.
+        for val in falsy {
+            let patch = std.sys.EnvPatch.new()
+                .set("UPDATE_GOLDENS", val)?
+                .set("BLOOD_PACKAGE_ROOT", "/nonexistent")?
+            let res = provide { std.sys.Env.Overlay(move patch) } {
+                try golden.check_golden("golden", "nope.golden", "x\n")
+            }
+            let .Err(err) = res else { assert false }
+            messages.push(err.message)
+        }
+
+        // Assert: none entered update mode, so every check failed as missing.
+        assert messages.len() == falsy.len()
+        for msg in messages {
+            assert msg.contains("missing golden file")
+        }
+    }
+}
+
+test "checkGolden_rootSlashDir_preservesLeadingSlash" {
+    provide { std.sys.Host } {
+        // Arrange: compare mode with an explicit root-slash directory.
+        let patch = std.sys.EnvPatch.new().unset("UPDATE_GOLDENS")
+
+        // Act: look up a nonexistent file under "/".
+        let res = provide { std.sys.Env.Overlay(move patch) } {
+            try golden.check_golden("/", "nonexistent_blood_golden", "x\n")
+        }
+
+        // Assert: the leading slash is preserved in the reported path.
+        let .Err(err) = res else { assert false }
+        assert err.path == "/nonexistent_blood_golden"
+    }
+}
+
+test "checkGolden_invalidUtf8Golden_failsCompareAndOverwritesOnUpdate" {
+    provide { std.sys.Host } {
+        // Arrange: a temp golden file containing invalid UTF-8 bytes.
+        let tmp = std.test.TempDir.with_prefix("blood_golden_utf8_")?
+        let root = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let target = std.path.join(root, "bad.golden")
+        std.sys.Fs.write(target, [0xff, 0xfe])?
+        let compare_patch = std.sys.EnvPatch.new().unset("UPDATE_GOLDENS")
+        let update_patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "1")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+
+        // Act: fail in compare mode on invalid UTF-8, then overwrite in update mode.
+        let compare_res = provide { std.sys.Env.Overlay(move compare_patch) } {
+            try golden.check_golden(root, "bad.golden", "valid\n")
+        }
+        provide { std.sys.Env.Overlay(move update_patch) } {
+            golden.assert_golden(".", "bad.golden", "valid\n")
+        }
+
+        // Assert: compare reported non-UTF-8 and update replaced it with valid text.
+        let .Err(err) = compare_res else { assert false }
+        assert err.message.contains("is not valid UTF-8")
+        assert std.sys.Fs.read_text(target)? == "valid\n"
+    }
+}
+
+test "assertGolden_updateMode_createsNestedDirectories" {
+    provide { std.sys.Host } {
+        // Arrange: temp package root and nested golden path.
+        let tmp = std.test.TempDir.with_prefix("blood_golden_create_")?
+        let root = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "1")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+
+        // Act: assert in update mode.
+        provide { std.sys.Env.Overlay(move patch) } {
+            golden.assert_golden("nested/goldens", "out.golden", "line 1\nline 2\n")
+        }
+
+        // Assert: missing directories were created and content was written.
+        let written_path = std.path.join(root, "nested/goldens/out.golden")
+        assert std.sys.Fs.read_text(written_path)? == "line 1\nline 2\n"
+    }
+}
+
+test "assertGolden_updateModeBrokenSymlink_writesTargetFile" {
+    provide { std.sys.Host } {
+        // Arrange: temp root with a dangling symlink pointing to a missing file inside the root.
+        let tmp = std.test.TempDir.with_prefix("blood_golden_symlink_")?
+        let root = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let missing_target = std.path.join(root, "real.golden")
+        let link = std.path.join(root, "link.golden")
+        std.sys.Fs.symlink(missing_target, link)?
+        let patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "1")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+
+        // Act: update through the dangling symlink.
+        provide { std.sys.Env.Overlay(move patch) } {
+            golden.assert_golden(".", "link.golden", "healed\n")
+        }
+
+        // Assert: writing followed the symlink and created missing_target with the written content.
+        assert std.sys.Fs.read_text(missing_target)? == "healed\n"
+        assert std.sys.Fs.read_text(link)? == "healed\n"
+    }
+}
+
+test "assertGolden_updateMode_preservesInodeAndMtimeWhenUnchanged" {
+    provide { std.sys.Host } {
+        // Arrange: existing golden file in a temp package root.
+        let tmp = std.test.TempDir.with_prefix("blood_golden_mtime_")?
+        let root = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let golden_dir = std.path.join(root, "golden")
+        std.sys.Fs.make_dir_all(golden_dir)?
+        let target = std.path.join(golden_dir, "keep.golden")
+        std.sys.write_text(target, "same content\n")?
+        let before = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?
+
+        // Act: update with unchanged content, then with changed content.
+        let patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "true")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            golden.assert_golden("golden", "keep.golden", "same content\n")
+        }
+        let after_same = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?
+        let patch2 = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "1")?
+            .set("BLOOD_PACKAGE_ROOT", root)?
+        provide { std.sys.Env.Overlay(move patch2) } {
+            golden.assert_golden("golden", "keep.golden", "updated content\n")
+        }
+        let after_edit = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?
+
+        // Assert: unchanged write preserves inode and mtime; edit preserves inode and updates text.
+        assert after_same.inode == before.inode
+        assert after_same.modified == before.modified
+        assert after_edit.inode == before.inode
+        assert std.sys.Fs.read_text(target)? == "updated content\n"
+    }
+}
+
+test "checkGolden_updateModeWithoutPackageRoot_failsClearly" {
+    provide { std.sys.Host } {
+        // Arrange: UPDATE_GOLDENS set with BLOOD_PACKAGE_ROOT unset.
+        let patch = std.sys.EnvPatch.new()
+            .set("UPDATE_GOLDENS", "1")?
+            .unset("BLOOD_PACKAGE_ROOT")
+
+        // Act: attempt to update.
+        let res = provide { std.sys.Env.Overlay(move patch) } {
+            try golden.check_golden("golden", "missing_root.golden", "hello\n")
+        }
+
+        // Assert: clear error tells user to use buck2 run.
+        let .Err(err) = res else { assert false }
+        assert err.message.contains("UPDATE_GOLDENS=1 requires BLOOD_PACKAGE_ROOT")
+        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+    }
+}
