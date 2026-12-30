@@ -1,0 +1,462 @@
+namespace golden
+
+// Golden file assertion and in-place update library for Blood tests.
+//
+// In normal test runs (`buck2 test`), `assert_golden(dir, name, actual)` reads
+// `<dir>/<name>` from the staged test workspace and fails with a readable
+// unified diff on mismatch. When `UPDATE_GOLDENS=1` (or `true`) is set,
+// it writes `actual` back into `<BLOOD_PACKAGE_ROOT>/<dir>/<name>` in place
+// (skipping the write when byte-identical to preserve file mtimes).
+
+const CONTEXT_LINES: u64 = 3
+const MAX_DP_CELLS: u64 = 250000
+
+/// Failure returned by `check_golden` when a golden file is missing, unreadable,
+/// mismatched, or cannot be updated because `BLOOD_PACKAGE_ROOT` is unset.
+@derive(Eq, Show)
+pub struct GoldenMismatch {
+    pub path: str
+    pub message: str
+}
+
+/// Internal edit operation emitted by the line diff engine.
+@derive(Copy, Eq)
+priv enum DiffKind {
+    Equal
+    Remove
+    Add
+}
+
+/// One line in a computed diff alongside its 1-based line numbers in expected/actual.
+priv struct DiffOp {
+    kind: DiffKind
+    text: str
+    old_line: u64
+    new_line: u64
+    no_newline: bool
+}
+
+/// Asserts that `actual` matches the golden file `<dir>/<name>`, or updates it in place
+/// when `UPDATE_GOLDENS` is `"1"` or `"true"`. Fails the current test with a unified diff on mismatch.
+pub fn assert_golden(dir: str, name: str, actual: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } {
+    check_golden(dir, name, actual) catch {
+        GoldenMismatch { message, .. } => std.test.fail_msg(message)
+    }
+}
+
+/// Compares `actual` against `<dir>/<name>` (or updates `<BLOOD_PACKAGE_ROOT>/<dir>/<name>`
+/// when `UPDATE_GOLDENS` is enabled), failing with `GoldenMismatch` instead of asserting directly.
+pub fn check_golden(dir: str, name: str, actual: str) needs { std.sys.Fs, std.sys.Env } fails { GoldenMismatch } {
+    let rel_path = join_rel_path(dir, name)
+    if is_update_mode() {
+        let .Some(pkg_root) = std.sys.Env.var_non_empty("BLOOD_PACKAGE_ROOT") else {
+            fail GoldenMismatch {
+                path: rel_path
+                message: "UPDATE_GOLDENS=1 requires BLOOD_PACKAGE_ROOT; run via: UPDATE_GOLDENS=1 buck2 run <test_target>"
+            }
+        }
+        let target = std.path.join(pkg_root, rel_path)
+        write_golden_if_changed(target, actual) catch {
+            err => fail GoldenMismatch {
+                path: target.clone()
+                message: "failed to write golden file '$target': $err"
+            }
+        }
+        return
+    }
+    let expected = read_golden(rel_path)?
+    if actual == expected {
+        return
+    }
+    let diff = format_unified_diff(rel_path, expected, actual)
+    fail GoldenMismatch {
+        path: rel_path.clone()
+        message: "golden mismatch for '$rel_path':\n$diff\nTo update goldens, run: UPDATE_GOLDENS=1 buck2 run <test_target>"
+    }
+}
+
+/// Formats a line-by-line unified diff between `expected` and `actual` with 3 lines of context, or returns `""` when identical.
+pub fn format_unified_diff(label: str, expected: str, actual: str) -> str {
+    if expected == actual {
+        return ""
+    }
+    let exp_lines = split_lines_exact(expected)
+    let act_lines = split_lines_exact(actual)
+    let exp_nl = expected.is_empty() || expected.ends_with("\n")
+    let act_nl = actual.is_empty() || actual.ends_with("\n")
+    let ops = compute_diff_ops(exp_lines, act_lines, exp_nl, act_nl)
+    let out = "--- expected/$label\n+++ actual/$label\n"
+    let n = ops.len()
+    let changed: Vec<u64> = []
+    for i in 0..n {
+        if !(ops[i].kind is .Equal) {
+            changed.push(i)
+        }
+    }
+    if changed.is_empty() {
+        return ""
+    }
+    // Group edits whose surrounding context windows overlap or touch into unified hunks.
+    let ci: u64 = 0
+    while ci < changed.len() {
+        let first_change = changed[ci]
+        let hunk_start = if first_change > CONTEXT_LINES { first_change - CONTEXT_LINES } else { 0 }
+        let last_change = first_change
+        ci += 1
+        while ci < changed.len() {
+            let next_change = changed[ci]
+            if next_change <= last_change + (CONTEXT_LINES * 2) + 1 {
+                last_change = next_change
+                ci += 1
+            } else {
+                break
+            }
+        }
+        let hunk_end = if last_change + CONTEXT_LINES + 1 < n {
+            last_change + CONTEXT_LINES + 1
+        } else {
+            n
+        }
+        append_hunk(mut out, ops, hunk_start, hunk_end)
+    }
+    out
+}
+
+/// Joins `dir` and `name` into a clean path without duplicate slashes.
+priv fn join_rel_path(dir: str, name: str) -> str {
+    let trimmed_dir = trim_trailing_slashes(dir)
+    let trimmed_name = trim_leading_slashes(name)
+    if dir.starts_with("/") && trimmed_dir.is_empty() {
+        if trimmed_name.is_empty() { "/" } else { "/$trimmed_name" }
+    } else if trimmed_dir.is_empty() || trimmed_dir == "." {
+        trimmed_name
+    } else if trimmed_name.is_empty() {
+        trimmed_dir
+    } else {
+        "$trimmed_dir/$trimmed_name"
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+/// Returns true when `UPDATE_GOLDENS` is set to `"1"` or `"true"` (case-insensitive).
+priv fn is_update_mode() -> bool needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var_non_empty("UPDATE_GOLDENS") else { return false }
+    val == "1" || std.text.ascii_lower_str(val) == "true"
+}
+
+/// Reads an existing golden file from the staged test workspace, failing cleanly if absent.
+priv fn read_golden(rel_path: str) -> str needs { std.sys.Fs } fails { GoldenMismatch } {
+    std.sys.Fs.read_text(rel_path) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                fail GoldenMismatch {
+                    path: rel_path.clone()
+                    message: "missing golden file '$rel_path'\nTo create goldens, run: UPDATE_GOLDENS=1 buck2 run <test_target>"
+                }
+            }
+            fail GoldenMismatch {
+                path: rel_path.clone()
+                message: "failed to read golden file '$path': $kind"
+            }
+        }
+        std.Malformed { .. } => fail GoldenMismatch {
+            path: rel_path.clone()
+            message: "golden file '$rel_path' is not valid UTF-8"
+        }
+    }
+}
+
+/// Writes `content` to `target` in place, creating parent directories and skipping unchanged files.
+priv fn write_golden_if_changed(target: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let desired = std.bytes.of_str(content)
+    let existing = try std.sys.Fs.read(target)
+    match existing {
+        .Ok(bytes) => {
+            if bytes.view_of().eq(desired.view_of()) {
+                return
+            }
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                fail err
+            }
+        }
+    }
+    let parent = std.path.parent(target) ?? "."
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open(target, .Truncate)?
+    let write_res = try std.sys.Fs.write_all(fd, desired)
+    let close_res = try std.sys.Fs.close(move fd)
+    write_res?
+    close_res?
+}
+
+/// Splits text on `\n`, dropping only the single trailing empty element produced by a final newline.
+priv fn split_lines_exact(text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        lines.push(text[start..text.len()].clone())
+    }
+    lines
+}
+
+/// Computes minimal line-level edit operations using prefix/suffix trimming and LCS DP.
+priv fn compute_diff_ops(
+    exp: Vec<str>,
+    act: Vec<str>,
+    exp_nl: bool,
+    act_nl: bool,
+) -> Vec<DiffOp> {
+    let n = exp.len()
+    let m = act.len()
+    // Trim matching prefix and suffix lines (preserving any trailing-newline mismatch on the last line).
+    let prefix: u64 = 0
+    while prefix < n && prefix < m && exp[prefix] == act[prefix] {
+        if (prefix + 1 < n || exp_nl) != (prefix + 1 < m || act_nl) {
+            break
+        }
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    if exp_nl == act_nl {
+        while suffix < (n - prefix) && suffix < (m - prefix) && exp[n - 1 - suffix] == act[m - 1 - suffix] {
+            suffix += 1
+        }
+    }
+    let ops: Vec<DiffOp> = []
+    for i in 0..prefix {
+        ops.push(DiffOp {
+            kind: .Equal
+            text: exp[i].clone()
+            old_line: i + 1
+            new_line: i + 1
+            no_newline: false
+        })
+    }
+    let mid_n = n - prefix - suffix
+    let mid_m = m - prefix - suffix
+    if mid_n > 0 && mid_m > 0 && mid_n <= MAX_DP_CELLS / mid_m {
+        append_lcs_ops(mut ops, exp, act, prefix, mid_n, mid_m, n, m, exp_nl, act_nl)
+    } else {
+        for i in 0..mid_n {
+            let idx = prefix + i
+            ops.push(DiffOp {
+                kind: .Remove
+                text: exp[idx].clone()
+                old_line: idx + 1
+                new_line: 0
+                no_newline: idx + 1 == n && !exp_nl
+            })
+        }
+        for j in 0..mid_m {
+            let idx = prefix + j
+            ops.push(DiffOp {
+                kind: .Add
+                text: act[idx].clone()
+                old_line: 0
+                new_line: idx + 1
+                no_newline: idx + 1 == m && !act_nl
+            })
+        }
+    }
+    for k in 0..suffix {
+        let oi = n - suffix + k
+        let ni = m - suffix + k
+        ops.push(DiffOp {
+            kind: .Equal
+            text: exp[oi].clone()
+            old_line: oi + 1
+            new_line: ni + 1
+            no_newline: oi + 1 == n && !exp_nl
+        })
+    }
+    ops
+}
+
+/// Runs bottom-up LCS DP over the differing middle slice and appends edit operations to `ops`.
+priv fn append_lcs_ops(
+    mut ops: Vec<DiffOp>,
+    exp: Vec<str>,
+    act: Vec<str>,
+    prefix: u64,
+    mid_n: u64,
+    mid_m: u64,
+    total_n: u64,
+    total_m: u64,
+    exp_nl: bool,
+    act_nl: bool,
+) {
+    let cols = mid_m + 1
+    let dp: Vec<u64> = Vec.with_capacity((mid_n + 1) * cols)
+    for _ in 0..((mid_n + 1) * cols) {
+        dp.push(0)
+    }
+    // Fill suffix LCS lengths from bottom-right so forward backtracking emits in-order ops.
+    let ri: u64 = mid_n
+    while ri > 0 {
+        let i = ri - 1
+        let rj: u64 = mid_m
+        while rj > 0 {
+            let j = rj - 1
+            let oi = prefix + i
+            let ni = prefix + j
+            let same_nl = (oi + 1 < total_n || exp_nl) == (ni + 1 < total_m || act_nl)
+            if exp[oi] == act[ni] && same_nl {
+                dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                let down = dp[(i + 1) * cols + j]
+                let right = dp[i * cols + (j + 1)]
+                dp[i * cols + j] = if down >= right { down } else { right }
+            }
+            rj -= 1
+        }
+        ri -= 1
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < mid_n || j < mid_m {
+        if i < mid_n && j < mid_m {
+            let oi = prefix + i
+            let ni = prefix + j
+            let same_nl = (oi + 1 < total_n || exp_nl) == (ni + 1 < total_m || act_nl)
+            if exp[oi] == act[ni] && same_nl {
+                ops.push(DiffOp {
+                    kind: .Equal
+                    text: exp[oi].clone()
+                    old_line: oi + 1
+                    new_line: ni + 1
+                    no_newline: oi + 1 == total_n && !exp_nl
+                })
+                i += 1
+                j += 1
+                continue
+            }
+        }
+        if i < mid_n && (j == mid_m || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+            let oi = prefix + i
+            ops.push(DiffOp {
+                kind: .Remove
+                text: exp[oi].clone()
+                old_line: oi + 1
+                new_line: 0
+                no_newline: oi + 1 == total_n && !exp_nl
+            })
+            i += 1
+        } else {
+            let ni = prefix + j
+            ops.push(DiffOp {
+                kind: .Add
+                text: act[ni].clone()
+                old_line: 0
+                new_line: ni + 1
+                no_newline: ni + 1 == total_m && !act_nl
+            })
+            j += 1
+        }
+    }
+}
+
+/// Appends one unified diff hunk (`@@ -old_start,old_count +new_start,new_count @@`) to `out`.
+priv fn append_hunk(mut out: str, ops: Vec<DiffOp>, start: u64, end: u64) {
+    let old_start: u64 = 0
+    let new_start: u64 = 0
+    let old_count: u64 = 0
+    let new_count: u64 = 0
+    for i in start..end {
+        let op = ops[i]
+        match op.kind {
+            .Equal => {
+                if old_start == 0 { old_start = op.old_line }
+                if new_start == 0 { new_start = op.new_line }
+                old_count += 1
+                new_count += 1
+            }
+            .Remove => {
+                if old_start == 0 { old_start = op.old_line }
+                old_count += 1
+            }
+            .Add => {
+                if new_start == 0 { new_start = op.new_line }
+                new_count += 1
+            }
+        }
+    }
+    // Pure insertion or pure deletion hunks anchor the empty side to its preceding line number.
+    if old_count == 0 {
+        old_start = prev_old_line(ops, start)
+    }
+    if new_count == 0 {
+        new_start = prev_new_line(ops, start)
+    }
+    out.push("@@ -")
+    std.text.push_u64(mut out, old_start)
+    out.push(",")
+    std.text.push_u64(mut out, old_count)
+    out.push(" +")
+    std.text.push_u64(mut out, new_start)
+    out.push(",")
+    std.text.push_u64(mut out, new_count)
+    out.push(" @@\n")
+    for i in start..end {
+        let op = ops[i]
+        match op.kind {
+            .Equal => out.push(" ")
+            .Remove => out.push("-")
+            .Add => out.push("+")
+        }
+        out.push(op.text)
+        out.push("\n")
+        if op.no_newline {
+            out.push("\\ No newline at end of file\n")
+        }
+    }
+}
+
+priv fn prev_old_line(ops: Vec<DiffOp>, before: u64) -> u64 {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if ops[i].old_line > 0 {
+            return ops[i].old_line
+        }
+    }
+    0
+}
+
+priv fn prev_new_line(ops: Vec<DiffOp>, before: u64) -> u64 {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if ops[i].new_line > 0 {
+            return ops[i].new_line
+        }
+    }
+    0
+}
