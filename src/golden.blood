@@ -2,7 +2,7 @@ namespace golden
 
 // Golden file assertion and in-place update library for Blood tests.
 //
-// In normal test runs (`buck2 test`), `assert_golden(dir, name, actual)` reads
+// In normal test runs (`weld test`), `assert_golden(dir, name, actual)` reads
 // `<dir>/<name>` from the staged test workspace and fails with a readable
 // unified diff on mismatch. When `UPDATE_GOLDENS=1` (or `true`) is set,
 // it writes `actual` back into `<BLOOD_PACKAGE_ROOT>/<dir>/<name>` in place
@@ -52,7 +52,7 @@ pub fn check_golden(dir: str, name: str, actual: str) needs { std.sys.Fs, std.sy
         let .Some(pkg_root) = std.sys.Env.var_non_empty("BLOOD_PACKAGE_ROOT") else {
             fail GoldenMismatch {
                 path: rel_path
-                message: "UPDATE_GOLDENS=1 requires BLOOD_PACKAGE_ROOT; run via: UPDATE_GOLDENS=1 buck2 run <test_target>"
+                message: "UPDATE_GOLDENS=1 requires BLOOD_PACKAGE_ROOT; run via: UPDATE_GOLDENS=1 weld run <test_target>"
             }
         }
         let target = std.path.join(pkg_root, rel_path)
@@ -71,7 +71,7 @@ pub fn check_golden(dir: str, name: str, actual: str) needs { std.sys.Fs, std.sy
     let diff = format_unified_diff(rel_path, expected, actual)
     fail GoldenMismatch {
         path: rel_path.clone()
-        message: "golden mismatch for '$rel_path':\n$diff\nTo update goldens, run: UPDATE_GOLDENS=1 buck2 run <test_target>"
+        message: "golden mismatch for '$rel_path':\n$diff\nTo update goldens, run: UPDATE_GOLDENS=1 weld run <test_target>"
     }
 }
 
@@ -166,7 +166,7 @@ priv fn read_golden(rel_path: str) -> str needs { std.sys.Fs } fails { GoldenMis
             if kind is .NotFound {
                 fail GoldenMismatch {
                     path: rel_path.clone()
-                    message: "missing golden file '$rel_path'\nTo create goldens, run: UPDATE_GOLDENS=1 buck2 run <test_target>"
+                    message: "missing golden file '$rel_path'\nTo create goldens, run: UPDATE_GOLDENS=1 weld run <test_target>"
                 }
             }
             fail GoldenMismatch {
