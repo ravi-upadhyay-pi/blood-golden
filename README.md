@@ -30,7 +30,7 @@ Golden file testing library for Blood (`0.0.22`) with zero external Blood depend
 2. Add `@blood_golden//:golden` to your `blood_test` `deps` and stage your golden directory via `data`:
 
    ```starlark
-   load("@rules_blood//weld:defs.bzl", "blood_test")
+   load("@rules_blood//rules:defs.bzl", "blood_test")
 
    blood_test(
        name = "test",
