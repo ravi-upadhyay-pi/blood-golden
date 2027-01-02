@@ -11,33 +11,33 @@ Golden file testing library for Blood (`0.0.22`) with zero external Blood depend
 
 ## Setup (Weld)
 
-1. Pin `blood_golden` alongside `rules_blood` in `WELD`:
+1. Pin `blood_golden` alongside `rules_blood` in root `BUILD`:
 
-   ```python
+   ```text
    git_dep(
-       name = "rules_blood",
-       url = "https://github.com/ravi-upadhyay-pi/rules-blood.git",
-       rev = "<commit>",
+       name: "rules_blood",
+       url: "https://github.com/ravi-upadhyay-pi/rules-blood.git",
+       rev: "<commit>",
    )
 
    git_dep(
-       name = "blood_golden",
-       url = "https://github.com/ravi-upadhyay-pi/blood-golden.git",
-       rev = "<commit>",
+       name: "blood_golden",
+       url: "https://github.com/ravi-upadhyay-pi/blood-golden.git",
+       rev: "<commit>",
    )
    ```
 
 2. Add `@blood_golden//:golden` to your `blood_test` `deps` and stage your golden directory via `data`:
 
-   ```starlark
-   load("@rules_blood//rules:defs.bzl", "blood_test")
+   ```text
+   load("@rules_blood//rules:defs.weld", blood)
 
-   blood_test(
-       name = "test",
-       srcs = glob(["src/*_tests.blood"]),
-       caps = ["Env", "Fs"],
-       data = glob(["golden/**"]),
-       deps = [
+   blood.blood_test(
+       name: "test",
+       srcs: glob(["src/*_tests.blood"]),
+       caps: ["Env", "Fs"],
+       data: glob(["golden/**"]),
+       deps: [
            ":lib",
            "@blood_golden//:golden",
        ],
