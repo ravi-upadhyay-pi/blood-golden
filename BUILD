@@ -3,7 +3,7 @@ repo(name: "blood_golden")
 git_dep(
     name: "rules_blood",
     url: "https://github.com/ravi-upadhyay-pi/rules-blood.git",
-    rev: "c6d67d382b93946c9aa7f0718554de0c56b67bed",
+    rev: "0a844de04cbbd20c9f97502fcbbd27e2cd638252",
 )
 
 load("@rules_blood//rules:defs.weld", blood)
