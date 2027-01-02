@@ -51,7 +51,7 @@ test "checkGolden_mismatch_formatsUnifiedDiffAndHint" {
         assert err.message.contains("--- expected/golden/diff_sample.golden")
         assert err.message.contains("+++ actual/golden/diff_sample.golden")
         assert err.message.contains("+different output")
-        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+        assert err.message.contains("UPDATE_GOLDENS=1 weld run <test_target>")
     }
 }
 
@@ -195,7 +195,7 @@ test "checkGolden_missingFile_reportsCreateHint" {
         let .Err(err) = res else { assert false }
         assert err.path == "golden/does_not_exist.golden"
         assert err.message.contains("missing golden file 'golden/does_not_exist.golden'")
-        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+        assert err.message.contains("UPDATE_GOLDENS=1 weld run <test_target>")
     }
 }
 
@@ -384,9 +384,9 @@ test "checkGolden_updateModeWithoutPackageRoot_failsClearly" {
             try golden.check_golden("golden", "missing_root.golden", "hello\n")
         }
 
-        // Assert: clear error tells user to use buck2 run.
+        // Assert: clear error tells user to use weld run.
         let .Err(err) = res else { assert false }
         assert err.message.contains("UPDATE_GOLDENS=1 requires BLOOD_PACKAGE_ROOT")
-        assert err.message.contains("UPDATE_GOLDENS=1 buck2 run <test_target>")
+        assert err.message.contains("UPDATE_GOLDENS=1 weld run <test_target>")
     }
 }
